@@ -4,9 +4,8 @@ use crate::{
     utils::{create_response, get_track_metadata},
 };
 use serenity::{all::CommandInteraction, client::Context};
-use songbird::{Call, tracks::TrackHandle};
+use songbird::tracks::{TrackHandle, TrackQueue};
 use std::cmp::min;
-use tokio::sync::MutexGuard;
 
 pub async fn skip(ctx: &Context, interaction: &mut CommandInteraction) -> Result<(), ParrotError> {
     let guild_id = interaction.guild_id.unwrap();
@@ -19,30 +18,34 @@ pub async fn skip(ctx: &Context, interaction: &mut CommandInteraction) -> Result
         None => 1,
     };
 
-    let handler = call.lock().await;
-    let queue = handler.queue();
+    let (current_track, tracks_to_skip) = {
+        let handler = call.lock().await;
+        let queue = handler.queue();
 
-    verify(!queue.is_empty(), ParrotError::NothingPlaying)?;
+        verify(!queue.is_empty(), ParrotError::NothingPlaying)?;
 
-    let tracks_to_skip = min(to_skip, queue.len());
+        let tracks_to_skip = min(to_skip, queue.len());
 
-    handler.queue().modify_queue(|v| {
-        v.drain(1..tracks_to_skip);
-    });
+        queue.modify_queue(|v| {
+            v.drain(1..tracks_to_skip);
+        });
 
-    force_skip_top_track(&handler).await?;
-    create_skip_response(ctx, interaction, &handler, tracks_to_skip).await
+        force_skip_top_track(queue)?;
+
+        (queue.current(), tracks_to_skip)
+    };
+    create_skip_response(ctx, interaction, current_track, tracks_to_skip).await
 }
 
 pub async fn create_skip_response(
     ctx: &Context,
     interaction: &mut CommandInteraction,
-    handler: &MutexGuard<'_, Call>,
+    current_track: Option<TrackHandle>,
     tracks_to_skip: usize,
 ) -> Result<(), ParrotError> {
-    match handler.queue().current() {
+    match current_track {
         Some(track) => {
-            let metadata = get_track_metadata(&track, &ctx.data).await?;
+            let metadata = get_track_metadata(&track);
 
             create_response(
                 &ctx.http,
@@ -64,16 +67,18 @@ pub async fn create_skip_response(
     }
 }
 
-pub async fn force_skip_top_track(
-    handler: &MutexGuard<'_, Call>,
-) -> Result<Vec<TrackHandle>, ParrotError> {
-    // this is an odd sequence of commands to ensure the queue is properly updated
-    // apparently, skipping/stopping a track takes a while to remove it from the queue
-    // also, manually removing tracks doesn't trigger the next track to play
-    // so first, stop the top song, manually remove it and then resume playback
-    handler.queue().current().unwrap().stop().ok();
-    let _ = handler.queue().dequeue(0);
-    handler.queue().resume().ok();
+// this is an odd sequence of commands to ensure the queue is properly updated
+// apparently, skipping/stopping a track takes a while to remove it from the queue
+// also, manually removing tracks doesn't trigger the next track to play
+// so first, stop the top song, manually remove it and then resume playback
+pub fn force_skip_top_track(queue: &TrackQueue) -> Result<Vec<TrackHandle>, ParrotError> {
+    queue
+        .current()
+        .ok_or(ParrotError::NothingPlaying)?
+        .stop()
+        .ok();
+    let _ = queue.dequeue(0);
+    queue.resume().ok();
 
-    Ok(handler.queue().current_queue())
+    Ok(queue.current_queue())
 }

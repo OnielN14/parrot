@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
 };
 
 use serenity::{
@@ -8,10 +8,10 @@ use serenity::{
         channel::Message,
         id::{GuildId, UserId},
     },
-    prelude::{RwLock, TypeMapKey},
+    prelude::TypeMapKey,
 };
 
-type QueueMessage = (Message, Arc<RwLock<usize>>);
+type QueueMessage = (Message, Arc<AtomicUsize>);
 
 #[derive(Default)]
 pub struct GuildCache {

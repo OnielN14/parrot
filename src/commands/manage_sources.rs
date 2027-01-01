@@ -1,6 +1,6 @@
 use crate::{
     errors::ParrotError,
-    guild::settings::{GuildSettings, GuildSettingsMap},
+    guild::settings::{GuildSettings, GuildSettingsMap, guild_save_lock},
     messaging::messages::{
         DOMAIN_FORM_ALLOWED_PLACEHOLDER, DOMAIN_FORM_ALLOWED_TITLE, DOMAIN_FORM_BANNED_PLACEHOLDER,
         DOMAIN_FORM_BANNED_TITLE, DOMAIN_FORM_TITLE,
@@ -83,32 +83,39 @@ pub async fn allow(ctx: &Context, interaction: &mut CommandInteraction) -> Resul
 
     collector
         .then(|int| async move {
-            let mut data = ctx.data.write().await;
-            let settings = data.get_mut::<GuildSettingsMap>().unwrap();
+            let save_lock = guild_save_lock(ctx, guild_id).await;
+            let _save_lock = save_lock.lock().await;
+            let setting_snapshot = {
+                let mut data = ctx.data.write().await;
+                let settings = data.get_mut::<GuildSettingsMap>().unwrap();
 
-            let inputs: Vec<_> = int
-                .data
-                .components
-                .iter()
-                .flat_map(|r| r.components.iter())
-                .collect();
+                let inputs: Vec<_> = int
+                    .data
+                    .components
+                    .iter()
+                    .flat_map(|r| r.components.iter())
+                    .collect();
 
-            let guild_settings = settings.get_mut(&guild_id).unwrap();
+                let guild_settings = settings.get_mut(&guild_id).unwrap();
 
-            for input in inputs.iter() {
-                if let ActionRowComponent::InputText(it) = input {
-                    if it.custom_id == "allowed_domains" {
-                        guild_settings.set_allowed_domains(&it.value.clone().unwrap());
-                    }
+                for input in inputs.iter() {
+                    if let ActionRowComponent::InputText(it) = input {
+                        if it.custom_id == "allowed_domains" {
+                            guild_settings.set_allowed_domains(&it.value.clone().unwrap());
+                        }
 
-                    if it.custom_id == "banned_domains" {
-                        guild_settings.set_banned_domains(&it.value.clone().unwrap());
+                        if it.custom_id == "banned_domains" {
+                            guild_settings.set_banned_domains(&it.value.clone().unwrap());
+                        }
                     }
                 }
-            }
 
-            guild_settings.update_domains();
-            guild_settings.save().unwrap();
+                guild_settings.update_domains();
+                guild_settings.clone()
+            };
+
+            setting_snapshot.save().await.unwrap();
+            drop(_save_lock);
 
             // it's now safe to close the modal, so send a response to it
             int.create_response(&ctx.http, CreateInteractionResponse::Acknowledge)

@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.93-slim AS build
+FROM rust:1.95-slim AS build
 
 WORKDIR /parrot
 

@@ -1,13 +1,14 @@
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use serenity::{model::id::GuildId, prelude::TypeMapKey};
+use serenity::{all::Context, model::id::GuildId, prelude::TypeMapKey};
 use std::{
     collections::{HashMap, HashSet},
     env,
     fs::{OpenOptions, create_dir_all},
-    io::{BufReader, BufWriter},
-    path::Path,
+    io::{BufReader, BufWriter, Write},
+    sync::Arc,
 };
+use tokio::sync::Mutex;
 
 use crate::errors::ParrotError;
 
@@ -19,7 +20,7 @@ lazy_static! {
         env::var("SETTINGS_PATH").unwrap_or(DEFAULT_SETTINGS_PATH.to_string());
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct GuildSettings {
     pub guild_id: GuildId,
     pub autopause: bool,
@@ -44,34 +45,54 @@ impl GuildSettings {
         }
     }
 
-    pub fn load_if_exists(&mut self) -> Result<(), ParrotError> {
-        let path = format!("{}/{}.json", SETTINGS_PATH.as_str(), self.guild_id);
-        if !Path::new(&path).exists() {
-            return Ok(());
-        }
-        self.load()
+    pub fn get_config_path(&self) -> String {
+        format!("{}/{}.json", SETTINGS_PATH.as_str(), self.guild_id)
     }
 
-    pub fn load(&mut self) -> Result<(), ParrotError> {
-        let path = format!("{}/{}.json", SETTINGS_PATH.as_str(), self.guild_id);
-        let file = OpenOptions::new().read(true).open(path)?;
-        let reader = BufReader::new(file);
-        *self = serde_json::from_reader::<_, GuildSettings>(reader)?;
+    pub async fn load(&mut self) -> Result<(), ParrotError> {
+        let path = self.get_config_path();
+
+        let data = tokio::task::spawn_blocking(move || {
+            let file = match OpenOptions::new().read(true).open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+
+            let reader = BufReader::new(file);
+            let data = serde_json::from_reader::<_, GuildSettings>(reader)?;
+            Ok::<Option<GuildSettings>, ParrotError>(Some(data))
+        })
+        .await
+        .map_err(|err| ParrotError::IO(err.into()))??;
+
+        if let Some(data) = data {
+            *self = data;
+        }
         Ok(())
     }
 
-    pub fn save(&self) -> Result<(), ParrotError> {
-        create_dir_all(SETTINGS_PATH.as_str())?;
-        let path = format!("{}/{}.json", SETTINGS_PATH.as_str(), self.guild_id);
+    pub async fn save(&self) -> Result<(), ParrotError> {
+        let settings = self.clone();
+        let path = self.get_config_path();
 
-        let file = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(path)?;
+        tokio::task::spawn_blocking(move || {
+            create_dir_all(SETTINGS_PATH.as_str())?;
 
-        let writer = BufWriter::new(file);
-        serde_json::to_writer(writer, self)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .create(true)
+                .open(path)?;
+
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &settings)?;
+            writer.flush()?;
+
+            Ok::<_, ParrotError>(())
+        })
+        .await
+        .map_err(|err| ParrotError::IO(err.into()))??;
         Ok(())
     }
 
@@ -119,4 +140,30 @@ pub struct GuildSettingsMap;
 
 impl TypeMapKey for GuildSettingsMap {
     type Value = HashMap<GuildId, GuildSettings>;
+}
+
+pub struct GuildSaveLocksMap;
+
+impl TypeMapKey for GuildSaveLocksMap {
+    type Value = HashMap<GuildId, Arc<Mutex<()>>>;
+}
+
+pub async fn guild_save_lock(ctx: &Context, guild_id: GuildId) -> Arc<Mutex<()>> {
+    {
+        let data = ctx.data.read().await;
+        if let Some(lock) = data
+            .get::<GuildSaveLocksMap>()
+            .and_then(|locks| locks.get(&guild_id))
+            .cloned()
+        {
+            return lock;
+        }
+    }
+
+    let mut data = ctx.data.write().await;
+    data.get_mut::<GuildSaveLocksMap>()
+        .unwrap()
+        .entry(guild_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }

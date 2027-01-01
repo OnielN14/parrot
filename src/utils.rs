@@ -7,22 +7,12 @@ use serenity::{
     builder::CreateEmbed,
     http::{Http, HttpError},
     model::channel::Message,
-    prelude::{TypeMap, TypeMapKey},
 };
 use songbird::{input::AuxMetadata, tracks::TrackHandle};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::RwLock;
 use url::Url;
 
-use crate::{
-    errors::ParrotError, guild::metadata_store::MetadataStore, messaging::message::ParrotMessage,
-};
-
-pub struct AuxMetadataTypeMapKey;
-
-impl TypeMapKey for AuxMetadataTypeMapKey {
-    type Value = AuxMetadata;
-}
+use crate::{errors::ParrotError, messaging::message::ParrotMessage};
 
 pub async fn create_response(
     http: &Arc<Http>,
@@ -102,34 +92,13 @@ pub async fn edit_embed_response(
         .map_err(Into::into)
 }
 
-pub async fn get_track_metadata(
-    track: &TrackHandle,
-    data: &Arc<RwLock<TypeMap>>,
-) -> Result<AuxMetadata, ParrotError> {
-    let ctx_data = data.read().await;
-    let metadata_store = ctx_data.get::<MetadataStore>().unwrap();
-
-    let metadata = metadata_store
-        .retrieve_metadata(&track.uuid().to_string())
-        .ok_or(ParrotError::Other("Unable to retrieve metadata"))
-        .cloned()?;
-
-    drop(ctx_data);
-
-    Ok(metadata)
-
-    // let data = Arc::into_inner(track.data::<Arc<AuxMetadata>>())
-    //     .ok_or(ParrotError::Other("Unable to retrieve metadata"))?;
-
-    // Arc::into_inner(data).ok_or(ParrotError::Other("Unable to retrieve metadata"))
+pub fn get_track_metadata(track: &TrackHandle) -> AuxMetadata {
+    track.data::<AuxMetadata>().as_ref().clone()
 }
 
-pub async fn create_now_playing_embed(
-    track: &TrackHandle,
-    data: &Arc<RwLock<TypeMap>>,
-) -> Result<CreateEmbed, ParrotError> {
+pub async fn create_now_playing_embed(track: &TrackHandle) -> Result<CreateEmbed, ParrotError> {
     let mut embed = CreateEmbed::default();
-    let metadata = get_track_metadata(track, data).await?;
+    let metadata = get_track_metadata(track);
 
     embed = embed
         .author(CreateEmbedAuthor::new(format!(

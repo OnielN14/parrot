@@ -19,5 +19,7 @@ pub async fn resume(
     verify(!queue.is_empty(), ParrotError::NothingPlaying)?;
     verify(queue.resume(), ParrotError::Other("Failed resuming track"))?;
 
+    drop(handler);
+
     create_response(&ctx.http, interaction, ParrotMessage::Resume).await
 }

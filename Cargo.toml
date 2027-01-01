@@ -7,7 +7,7 @@ description = "A Discord music bot built in Rust"
 repository = "https://github.com/aquelemiguel/parrot"
 license = "MIT"
 keywords = ["discord", "music-bot", "rust"]
-rust-version = "1.93.0"
+rust-version = "1.95.0"
 
 [dependencies]
 dotenv = "0.15.0"

@@ -12,7 +12,7 @@ jobs:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust-version }}
     strategy:
       matrix:
-        rust-version: ["1.93.0"]
+        rust-version: ["1.95.0"]
     runs-on: ubuntu-latest
     steps:
       - name: Repository Checkout

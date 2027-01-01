@@ -15,6 +15,7 @@ pub async fn pause(ctx: &Context, interaction: &mut CommandInteraction) -> Resul
 
     verify(!queue.is_empty(), ParrotError::NothingPlaying)?;
     verify(queue.pause(), ParrotError::Other("Failed to pause"))?;
+    drop(handler);
 
     create_response(&ctx.http, interaction, ParrotMessage::Pause).await
 }
