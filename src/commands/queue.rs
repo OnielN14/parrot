@@ -24,7 +24,10 @@ use std::{
     cmp::{max, min},
     fmt::Write,
     ops::Add,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -42,8 +45,7 @@ pub async fn queue(ctx: &Context, interaction: &mut CommandInteraction) -> Resul
 
     let num_pages = calculate_num_pages(&tracks);
     let message = build_nav_btns(
-        CreateInteractionResponseMessage::new()
-            .add_embed(create_queue_embed(&tracks, 0, &ctx.data).await?),
+        CreateInteractionResponseMessage::new().add_embed(create_queue_embed(&tracks, 0).await?),
         0,
         num_pages,
     );
@@ -53,7 +55,7 @@ pub async fn queue(ctx: &Context, interaction: &mut CommandInteraction) -> Resul
         .await?;
 
     let mut message = interaction.get_response(&ctx.http).await?;
-    let page: Arc<RwLock<usize>> = Arc::new(RwLock::new(0));
+    let page: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
     // store this interaction to context.data for later edits
     let mut data = ctx.data.write().await;
@@ -90,20 +92,25 @@ pub async fn queue(ctx: &Context, interaction: &mut CommandInteraction) -> Resul
         drop(handler);
 
         let num_pages = calculate_num_pages(&tracks);
-        let mut page_wlock = page.write().await;
+        let compute_next = |current: usize| -> Option<usize> {
+            Some(match btn_id.as_str() {
+                "<<" => 0,
+                "<" => min(current.saturating_sub(1), num_pages - 1),
+                ">" => min(current.add(1), num_pages - 1),
+                ">>" => num_pages - 1,
+                _ => return None,
+            })
+        };
 
-        *page_wlock = match btn_id.as_str() {
-            "<<" => 0,
-            "<" => min(page_wlock.saturating_sub(1), num_pages - 1),
-            ">" => min(page_wlock.add(1), num_pages - 1),
-            ">>" => num_pages - 1,
-            _ => continue,
+        let page = match page.try_update(Ordering::Relaxed, Ordering::Relaxed, compute_next) {
+            Ok(previous) => compute_next(previous).unwrap(),
+            Err(_) => continue,
         };
 
         let message = build_nav_btns(
             CreateInteractionResponseMessage::new()
-                .add_embed(create_queue_embed(&tracks, *page_wlock, &ctx.data).await?),
-            *page_wlock,
+                .add_embed(create_queue_embed(&tracks, page).await?),
+            page,
             num_pages,
         );
 
@@ -127,12 +134,11 @@ pub async fn queue(ctx: &Context, interaction: &mut CommandInteraction) -> Resul
 pub async fn create_queue_embed(
     tracks: &[TrackHandle],
     page: usize,
-    data: &Arc<RwLock<TypeMap>>,
 ) -> Result<CreateEmbed, ParrotError> {
     let mut embed = CreateEmbed::new();
 
     let description = if !tracks.is_empty() {
-        let metadata = get_track_metadata(&tracks[0], data).await?;
+        let metadata = get_track_metadata(&tracks[0]);
         embed = embed.thumbnail(metadata.thumbnail.unwrap());
 
         format!(
@@ -147,11 +153,7 @@ pub async fn create_queue_embed(
 
     embed = embed
         .field(QUEUE_NOW_PLAYING, &description, false)
-        .field(
-            QUEUE_UP_NEXT,
-            build_queue_page(tracks, page, data).await,
-            false,
-        )
+        .field(QUEUE_UP_NEXT, build_queue_page(tracks, page).await, false)
         .footer(CreateEmbedFooter::new(format!(
             "{} {} {} {}",
             QUEUE_PAGE,
@@ -188,11 +190,7 @@ pub fn build_nav_btns(
     message.components(components)
 }
 
-async fn build_queue_page(
-    tracks: &[TrackHandle],
-    page: usize,
-    data: &Arc<RwLock<TypeMap>>,
-) -> String {
+async fn build_queue_page(tracks: &[TrackHandle], page: usize) -> String {
     let start_idx = EMBED_PAGE_SIZE * page;
     let queue: Vec<&TrackHandle> = tracks
         .iter()
@@ -207,21 +205,16 @@ async fn build_queue_page(
     let mut description = String::new();
 
     for (i, t) in queue.iter().enumerate() {
-        let metadata = get_track_metadata(t, data).await;
+        let metadata = get_track_metadata(t);
 
-        let (title, url, duration): (String, String, String) = match metadata {
-            Ok(metadata) => {
-                let title = metadata.title.unwrap();
-                let url = metadata.source_url.unwrap();
-                let duration = get_human_readable_timestamp(metadata.duration);
-
-                (title, url, duration)
-            }
-            Err(_) => (
-                "Unable to retrieve title".to_string(),
-                "Unable to retrieve url".to_string(),
-                "Unable to retrieve duration".to_string(),
-            ),
+        let (title, url, duration): (String, String, String) = {
+            (
+                metadata.title.unwrap_or("Unable to retrieve title".into()),
+                metadata
+                    .source_url
+                    .unwrap_or("Unable to retrieve url".into()),
+                get_human_readable_timestamp(metadata.duration),
+            )
         };
 
         let _ = writeln!(

@@ -219,21 +219,27 @@ impl SerenityHandler {
 
     async fn load_guilds_settings(&self, ctx: &Context, ready: &Ready) {
         println!("[INFO] Loading guilds' settings");
-        let mut data = ctx.data.write().await;
+
+        let mut loaded = Vec::new();
         for guild in &ready.guilds {
             println!("[DEBUG] Loading guild settings for {:?}", guild);
-            let settings = data.get_mut::<GuildSettingsMap>().unwrap();
 
-            let guild_settings = settings
-                .entry(guild.id)
-                .or_insert_with(|| GuildSettings::new(guild.id));
-
-            if let Err(err) = guild_settings.load_if_exists() {
+            let mut settings = GuildSettings::new(guild.id);
+            if let Err(err) = settings.load().await {
                 println!(
                     "[ERROR] Failed to load guild {} settings due to {}",
                     guild.id, err
                 );
             }
+
+            loaded.push((guild.id, settings));
+        }
+
+        let mut data = ctx.data.write().await;
+        let map = data.get_mut::<GuildSettingsMap>().unwrap();
+
+        for (id, setting) in loaded {
+            map.insert(id, setting);
         }
     }
 
@@ -253,8 +259,10 @@ impl SerenityHandler {
         // parrot might have been disconnected manually
         if let Some(call) = manager.get(guild.id) {
             let mut handler = call.lock().await;
-            if handler.current_connection().is_none() {
-                handler.leave().await.unwrap();
+            if handler.current_connection().is_none()
+                && let Err(err) = handler.leave().await
+            {
+                println!("[ERROR] failed to clean up disconnected call: {err}");
             }
         }
 

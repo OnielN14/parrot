@@ -5,10 +5,9 @@ use crate::{
     messaging::{message::ParrotMessage, messages::REMOVED_QUEUE},
     utils::{create_embed_response, create_response, get_track_metadata},
 };
-use serenity::{all::CommandInteraction, builder::CreateEmbed, client::Context, prelude::TypeMap};
+use serenity::{all::CommandInteraction, builder::CreateEmbed, client::Context};
 use songbird::tracks::TrackHandle;
-use std::{cmp::min, convert::TryInto, sync::Arc};
-use tokio::sync::RwLock;
+use std::{cmp::min, convert::TryInto};
 
 pub async fn remove(
     ctx: &Context,
@@ -69,7 +68,7 @@ pub async fn remove(
     drop(data);
 
     if remove_until == remove_index {
-        let embed = create_remove_enqueued_embed(track, &ctx.data).await?;
+        let embed = create_remove_enqueued_embed(track).await?;
         create_embed_response(&ctx.http, interaction, embed).await?;
     } else {
         create_response(&ctx.http, interaction, ParrotMessage::RemoveMultiple).await?;
@@ -79,12 +78,9 @@ pub async fn remove(
     Ok(())
 }
 
-async fn create_remove_enqueued_embed(
-    track: &TrackHandle,
-    data: &Arc<RwLock<TypeMap>>,
-) -> Result<CreateEmbed, ParrotError> {
+async fn create_remove_enqueued_embed(track: &TrackHandle) -> Result<CreateEmbed, ParrotError> {
     let embed = CreateEmbed::default();
-    let metadata = get_track_metadata(track, data).await?;
+    let metadata = get_track_metadata(track);
 
     Ok(embed
         .field(

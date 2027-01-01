@@ -3,7 +3,6 @@ use crate::{
     errors::{ParrotError, verify},
     guild::{
         http_client::HttpClientInstance,
-        metadata_store::MetadataStore,
         settings::{GuildSettings, GuildSettingsMap},
         stored_queue::{GuildStoredQueue, GuildStoredQueueMap},
     },
@@ -29,7 +28,7 @@ use serenity::{
 use songbird::{
     Call,
     input::{AuxMetadata, Compose, YoutubeDl},
-    tracks::TrackHandle,
+    tracks::{Track, TrackHandle},
 };
 use std::{cmp::Ordering, error::Error as StdError, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
@@ -89,23 +88,30 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
                 Some(Spotify::extract(spotify, url).await?)
             }
             Some(other) => {
-                let mut data = ctx.data.write().await;
-                let settings = data.get_mut::<GuildSettingsMap>().unwrap();
-                let guild_settings = settings
-                    .entry(guild_id)
-                    .or_insert_with(|| GuildSettings::new(guild_id));
+                let is_domain_blocked = {
+                    let mut data = ctx.data.write().await;
+                    let settings = data.get_mut::<GuildSettingsMap>().unwrap();
 
-                let is_allowed = guild_settings
-                    .allowed_domains
-                    .iter()
-                    .any(|d| compare_domains(d, other));
+                    let guild_settings = settings
+                        .entry(guild_id)
+                        .or_insert_with(|| GuildSettings::new(guild_id));
 
-                let is_banned = guild_settings
-                    .banned_domains
-                    .iter()
-                    .any(|d| compare_domains(d, other));
+                    let is_allowed = guild_settings
+                        .allowed_domains
+                        .iter()
+                        .any(|d| compare_domains(d, other));
 
-                if is_banned || (guild_settings.banned_domains.is_empty() && !is_allowed) {
+                    let is_banned = guild_settings
+                        .banned_domains
+                        .iter()
+                        .any(|d| compare_domains(d, other));
+
+                    let is_empty = guild_settings.banned_domains.is_empty();
+
+                    is_banned || (is_empty && !is_allowed)
+                };
+
+                if is_domain_blocked {
                     return create_response(
                         &ctx.http,
                         interaction,
@@ -125,16 +131,19 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
             None => None,
         },
         Err(_) => {
-            let mut data = ctx.data.write().await;
-            let settings = data.get_mut::<GuildSettingsMap>().unwrap();
-            let guild_settings = settings
-                .entry(guild_id)
-                .or_insert_with(|| GuildSettings::new(guild_id));
+            let is_domain_blocked = {
+                let mut data = ctx.data.write().await;
+                let settings = data.get_mut::<GuildSettingsMap>().unwrap();
+                let guild_settings = settings
+                    .entry(guild_id)
+                    .or_insert_with(|| GuildSettings::new(guild_id));
 
-            if guild_settings.banned_domains.contains("youtube.com")
-                || (guild_settings.banned_domains.is_empty()
-                    && !guild_settings.allowed_domains.contains("youtube.com"))
-            {
+                guild_settings.banned_domains.contains("youtube.com")
+                    || (guild_settings.banned_domains.is_empty()
+                        && !guild_settings.allowed_domains.contains("youtube.com"))
+            };
+
+            if is_domain_blocked {
                 return create_response(
                     &ctx.http,
                     interaction,
@@ -184,21 +193,15 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
         }
         Mode::Next => match query_type.clone() {
             QueryType::Keywords(_) | QueryType::VideoLink(_) => {
-                let queue = insert_track(&call, http_client, &query_type, 1, &ctx.data).await?;
+                let queue = insert_track(&call, http_client, &query_type, 1).await?;
                 update_queue_messages(&ctx.http, &ctx.data, &queue, guild_id).await;
             }
             QueryType::PlaylistLink(url) => {
                 let urls = get_urls_from_playlist(http_client, url, None).await?;
 
                 for (idx, url) in urls.into_iter().flatten().enumerate() {
-                    let Ok(queue) = insert_track(
-                        &call,
-                        http_client,
-                        &QueryType::VideoLink(url),
-                        idx + 1,
-                        &ctx.data,
-                    )
-                    .await
+                    let Ok(queue) =
+                        insert_track(&call, http_client, &QueryType::VideoLink(url), idx + 1).await
                     else {
                         continue;
                     };
@@ -207,25 +210,22 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
             }
             QueryType::KeywordList(keywords_list) => {
                 for (idx, keywords) in keywords_list.into_iter().enumerate() {
-                    let queue = insert_track(
-                        &call,
-                        http_client,
-                        &QueryType::Keywords(keywords),
-                        idx + 1,
-                        &ctx.data,
-                    )
-                    .await?;
+                    let queue =
+                        insert_track(&call, http_client, &QueryType::Keywords(keywords), idx + 1)
+                            .await?;
                     update_queue_messages(&ctx.http, &ctx.data, &queue, guild_id).await;
                 }
             }
         },
         Mode::Jump => match query_type.clone() {
             QueryType::Keywords(_) | QueryType::VideoLink(_) => {
-                let mut queue = enqueue_track(&call, http_client, &query_type, &ctx.data).await?;
+                let mut queue = enqueue_track(&call, http_client, &query_type).await?;
 
                 if !queue_was_empty {
                     rotate_tracks(&call, 1).await.ok();
-                    queue = force_skip_top_track(&call.lock().await).await?;
+                    let handler = call.lock().await;
+                    let current_queue = handler.queue();
+                    queue = force_skip_top_track(current_queue)?;
                 }
 
                 update_queue_messages(&ctx.http, &ctx.data, &queue, guild_id).await;
@@ -236,20 +236,17 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
                 let mut insert_idx = 1;
 
                 for (i, url) in urls.into_iter().flatten().enumerate() {
-                    let Ok(mut queue) = insert_track(
-                        &call,
-                        http_client,
-                        &QueryType::VideoLink(url),
-                        insert_idx,
-                        &ctx.data,
-                    )
-                    .await
+                    let Ok(mut queue) =
+                        insert_track(&call, http_client, &QueryType::VideoLink(url), insert_idx)
+                            .await
                     else {
                         continue;
                     };
 
                     if i == 0 && !queue_was_empty {
-                        queue = force_skip_top_track(&call.lock().await).await?;
+                        let handler = call.lock().await;
+                        let current_queue = handler.queue();
+                        queue = force_skip_top_track(current_queue)?;
                     } else {
                         insert_idx += 1;
                     }
@@ -266,12 +263,13 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
                         http_client,
                         &QueryType::Keywords(keywords),
                         insert_idx,
-                        &ctx.data,
                     )
                     .await?;
 
                     if i == 0 && !queue_was_empty {
-                        queue = force_skip_top_track(&call.lock().await).await?;
+                        let handler = call.lock().await;
+                        let current_queue = handler.queue();
+                        queue = force_skip_top_track(current_queue)?;
                     } else {
                         insert_idx += 1;
                     }
@@ -286,8 +284,7 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
 
                 for url in urls.into_iter().flatten() {
                     let Ok(queue) =
-                        enqueue_track(&call, http_client, &QueryType::VideoLink(url), &ctx.data)
-                            .await
+                        enqueue_track(&call, http_client, &QueryType::VideoLink(url)).await
                     else {
                         continue;
                     };
@@ -296,13 +293,8 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
             }
             QueryType::KeywordList(keywords_list) => {
                 for keywords in keywords_list.into_iter() {
-                    let queue = enqueue_track(
-                        &call,
-                        http_client,
-                        &QueryType::Keywords(keywords),
-                        &ctx.data,
-                    )
-                    .await?;
+                    let queue =
+                        enqueue_track(&call, http_client, &QueryType::Keywords(keywords)).await?;
                     update_queue_messages(&ctx.http, &ctx.data, &queue, guild_id).await;
                 }
             }
@@ -326,15 +318,13 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
             match (query_type, mode) {
                 (QueryType::VideoLink(_) | QueryType::Keywords(_), Mode::Next) => {
                     let track = queue.first().unwrap();
-                    let embed =
-                        create_queued_embed(PLAY_TOP, track, estimated_time, &ctx.data).await?;
+                    let embed = create_queued_embed(PLAY_TOP, track, estimated_time).await?;
 
                     edit_embed_response(&ctx.http, interaction, embed).await?;
                 }
                 (QueryType::VideoLink(_) | QueryType::Keywords(_), Mode::End) => {
                     let track = queue.last().unwrap();
-                    let embed =
-                        create_queued_embed(PLAY_QUEUE, track, estimated_time, &ctx.data).await?;
+                    let embed = create_queued_embed(PLAY_QUEUE, track, estimated_time).await?;
 
                     edit_embed_response(&ctx.http, interaction, embed).await?;
                 }
@@ -346,7 +336,7 @@ pub async fn play(ctx: &Context, interaction: &mut CommandInteraction) -> Result
         }
         Ordering::Equal => {
             let track = queue.first().unwrap();
-            let embed = create_now_playing_embed(track, &ctx.data).await?;
+            let embed = create_now_playing_embed(track).await?;
 
             edit_embed_response(&ctx.http, interaction, embed).await?;
         }
@@ -363,7 +353,7 @@ async fn calculate_time_until_play(queue: &[TrackHandle], mode: Mode) -> Option<
 
     let top_track = queue.first()?;
     let top_track_elapsed = top_track.get_info().await.unwrap().position;
-    let top_track_aux_metadata = top_track.data::<Arc<AuxMetadata>>();
+    let top_track_aux_metadata = top_track.data::<AuxMetadata>();
 
     let top_track_duration = match top_track_aux_metadata.duration {
         Some(duration) => duration,
@@ -377,7 +367,7 @@ async fn calculate_time_until_play(queue: &[TrackHandle], mode: Mode) -> Option<
             let livestreams = center.len()
                 - center
                     .iter()
-                    .filter_map(|t| t.data::<Arc<AuxMetadata>>().duration)
+                    .filter_map(|t| t.data::<AuxMetadata>().duration)
                     .count();
 
             // if any of the tracks before are livestreams, the new track will never play
@@ -386,7 +376,7 @@ async fn calculate_time_until_play(queue: &[TrackHandle], mode: Mode) -> Option<
             }
 
             let durations = center.iter().fold(Duration::ZERO, |acc, x| {
-                let duration = x.data::<Arc<AuxMetadata>>().duration;
+                let duration = x.data::<AuxMetadata>().duration;
                 acc + duration.unwrap()
             });
 
@@ -399,10 +389,9 @@ async fn create_queued_embed(
     title: &str,
     track: &TrackHandle,
     estimated_time: Duration,
-    data: &Arc<RwLock<TypeMap>>,
 ) -> Result<CreateEmbed, ParrotError> {
     let mut embed = CreateEmbed::default();
-    let metadata = get_track_metadata(track, data).await?;
+    let metadata = get_track_metadata(track);
 
     embed = embed.thumbnail(metadata.thumbnail.unwrap()).field(
         title,
@@ -447,29 +436,33 @@ async fn enqueue_track(
     call: &Arc<Mutex<Call>>,
     http_client: &reqwest::Client,
     query_type: &QueryType,
-    data: &Arc<RwLock<TypeMap>>,
 ) -> Result<Vec<TrackHandle>, ParrotError> {
     let source = get_track_source(http_client.clone(), query_type.clone());
 
     let mut source_c = source.clone();
-    let mut handler = call.lock().await;
-    let track_handle = handler.enqueue_input(source.clone().into()).await;
-
     let aux_metadata = source_c.aux_metadata().await.map_err(|err| {
         println!("{:?}", err);
 
         ParrotError::Other("Unable to get AuxMetadata")
     })?;
 
+    let preload_time = aux_metadata
+        .duration
+        .map(|d| d.saturating_sub(Duration::from_secs(5)));
+    let track = Track::new_with_data(source.into(), Arc::new(aux_metadata.clone()));
+
+    let current_queue = {
+        let mut handler = call.lock().await;
+        let _ = handler.enqueue_with_preload(track, preload_time);
+
+        handler.queue().current_queue()
+    };
+
     if let Some(title) = &aux_metadata.title {
-        let mut ctx_data = data.write().await;
-        let metadata_store = ctx_data.get_mut::<MetadataStore>().unwrap();
-        metadata_store.insert_metadata(track_handle.uuid().to_string(), aux_metadata.clone());
-        drop(ctx_data);
         println!("[INFO] queueing {}", title);
     }
 
-    Ok(handler.queue().current_queue())
+    Ok(current_queue)
 }
 
 async fn insert_track(
@@ -477,14 +470,13 @@ async fn insert_track(
     http_client: &reqwest::Client,
     query_type: &QueryType,
     idx: usize,
-    data: &Arc<RwLock<TypeMap>>,
 ) -> Result<Vec<TrackHandle>, ParrotError> {
     let handler = call.lock().await;
     let queue_size = handler.queue().len();
     drop(handler);
 
     if queue_size <= 1 {
-        let queue = enqueue_track(call, http_client, query_type, data).await?;
+        let queue = enqueue_track(call, http_client, query_type).await?;
         return Ok(queue);
     }
 
@@ -493,7 +485,7 @@ async fn insert_track(
         ParrotError::NotInRange("index", idx as isize, 1, queue_size as isize),
     )?;
 
-    enqueue_track(call, http_client, query_type, data).await?;
+    enqueue_track(call, http_client, query_type).await?;
 
     let handler = call.lock().await;
     handler.queue().modify_queue(|queue| {
@@ -539,7 +531,7 @@ pub async fn normal_query_type_resolver(
 
     match query_type.clone() {
         QueryType::Keywords(_) | QueryType::VideoLink(_) => {
-            let queue = enqueue_track(call, http_client, query_type, data).await?;
+            let queue = enqueue_track(call, http_client, query_type).await?;
             update_queue_messages(http, data, &queue, guild_id).await;
             Ok(())
         }
@@ -547,13 +539,8 @@ pub async fn normal_query_type_resolver(
             let urls = get_urls_from_playlist(http_client, url, Some(mode)).await?;
 
             for url in urls.iter().filter_map(|v| v.clone()) {
-                let Ok(queue) = enqueue_track(
-                    call,
-                    http_client,
-                    &QueryType::VideoLink(url.to_string()),
-                    data,
-                )
-                .await
+                let Ok(queue) =
+                    enqueue_track(call, http_client, &QueryType::VideoLink(url.to_string())).await
                 else {
                     continue;
                 };
@@ -567,7 +554,6 @@ pub async fn normal_query_type_resolver(
                     call,
                     http_client,
                     &QueryType::Keywords(keywords.to_string()),
-                    data,
                 )
                 .await?;
                 update_queue_messages(http, data, &queue, guild_id).await;

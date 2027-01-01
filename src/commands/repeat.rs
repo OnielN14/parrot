@@ -14,7 +14,10 @@ pub async fn repeat(
     let call = manager.get(guild_id).unwrap();
 
     let handler = call.lock().await;
-    let track = match handler.queue().current() {
+    let current_track = handler.queue().current();
+    drop(handler);
+
+    let track = match current_track {
         Some(track) => track,
         None => {
             let _ = create_response(&ctx.http, interaction, ParrotMessage::Error).await;

@@ -9,7 +9,7 @@ use songbird::{
     Call, Event, EventContext, EventHandler,
     tracks::{PlayMode, TrackHandle},
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use crate::{
     commands::{
@@ -19,10 +19,7 @@ use crate::{
         },
         voteskip::forget_skip_votes,
     },
-    guild::{
-        cache::GuildCacheMap, metadata_store::MetadataStore, settings::GuildSettingsMap,
-        stored_queue::GuildStoredQueueMap,
-    },
+    guild::{cache::GuildCacheMap, settings::GuildSettingsMap, stored_queue::GuildStoredQueueMap},
 };
 
 pub struct TrackEndHandler {
@@ -90,17 +87,6 @@ impl EventHandler for TrackEndHandler {
                     }
                 }
             }
-        } else {
-            let current_track = {
-                let handler = self.call.lock().await;
-                handler.queue().current()
-            };
-
-            if let Some(track) = current_track {
-                let mut data = self.ctx_data.write().await;
-                let metadata_store = data.get_mut::<MetadataStore>().unwrap();
-                metadata_store.remove_metadata(&track.uuid().to_string());
-            }
         }
 
         let _ = forget_skip_votes(&self.ctx_data, self.guild_id).await;
@@ -157,16 +143,19 @@ pub async fn update_queue_messages(
     for (message, page_lock) in messages.iter_mut() {
         // has the page size shrunk?
         let num_pages = calculate_num_pages(tracks);
-        let mut page = page_lock.write().await;
-        *page = usize::min(*page, num_pages - 1);
+        let page = {
+            let max = num_pages - 1;
+            let previous = page_lock.fetch_min(max, Ordering::Relaxed);
+            previous.min(max)
+        };
 
-        let embed = create_queue_embed(tracks, *page, ctx_data).await;
+        let embed = create_queue_embed(tracks, page).await;
 
         if let Ok(embed) = embed {
             let edit_message = message
                 .edit(
                     &http,
-                    build_nav_btns(EditMessage::new().add_embed(embed), *page, num_pages),
+                    build_nav_btns(EditMessage::new().add_embed(embed), page, num_pages),
                 )
                 .await;
 
