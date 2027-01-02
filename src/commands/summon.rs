@@ -63,7 +63,13 @@ pub async fn summon(
             },
         );
 
-        handler.add_global_event(Event::Track(TrackEvent::Error), TrackErrorHandler);
+        handler.add_global_event(
+            Event::Track(TrackEvent::Error),
+            TrackErrorHandler {
+                http: ctx.http.clone(),
+                channel_id: interaction.channel_id,
+            },
+        );
 
         handler.add_global_event(
             Event::Track(TrackEvent::End),

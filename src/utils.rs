@@ -131,6 +131,40 @@ pub async fn create_now_playing_embed(track: &TrackHandle) -> Result<CreateEmbed
     Ok(embed.footer(CreateEmbedFooter::new(footer_text).icon_url(footer_icon_url)))
 }
 
+pub fn create_track_error_embed(
+    track: &TrackHandle,
+    reason: Option<String>,
+) -> Result<CreateEmbed, ParrotError> {
+    let metadata = get_track_metadata(track);
+
+    let title = metadata
+        .title
+        .clone()
+        .unwrap_or_else(|| "Unknown Track".into());
+
+    let mut embed = CreateEmbed::new()
+        .author(CreateEmbedAuthor::new(format!(
+            "{}",
+            ParrotMessage::PlaybackFailed
+        )))
+        .title(title)
+        .description("Skipped. Unable to play this track");
+
+    if let Some(reason) = reason {
+        embed = embed.footer(CreateEmbedFooter::new(reason));
+    }
+
+    if let Some(url) = metadata.source_url {
+        embed = embed.url(url);
+    }
+
+    if let Some(thumbnail) = metadata.thumbnail {
+        embed = embed.thumbnail(thumbnail);
+    }
+
+    Ok(embed)
+}
+
 pub fn get_footer_info(url: &str) -> (String, String) {
     let url_data = Url::parse(url).unwrap();
     let domain = url_data.host_str().unwrap();
