@@ -18,6 +18,7 @@ pub enum ParrotMessage {
     NowPlaying,
     Pause,
     PlayAllFailed,
+    PlaybackFailed,
     PlayDomainBanned { domain: String },
     PlaylistQueued,
     RemoveMultiple,
@@ -71,6 +72,7 @@ impl Display for ParrotMessage {
                 "{} [{}]({}/tag/v{})\n{}({}/latest)",
                 VERSION, current, RELEASES_LINK, current, VERSION_LATEST, RELEASES_LINK
             )),
+            Self::PlaybackFailed => f.write_str(PLAYBACK_FAILED),
         }
     }
 }

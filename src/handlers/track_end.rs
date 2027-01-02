@@ -1,5 +1,5 @@
 use serenity::{
-    all::{CreateActionRow, EditMessage},
+    all::{ChannelId, CreateActionRow, CreateMessage, EditMessage},
     async_trait,
     http::Http,
     model::id::GuildId,
@@ -20,6 +20,7 @@ use crate::{
         voteskip::forget_skip_votes,
     },
     guild::{cache::GuildCacheMap, settings::GuildSettingsMap, stored_queue::GuildStoredQueueMap},
+    utils::create_track_error_embed,
 };
 
 pub struct TrackEndHandler {
@@ -29,7 +30,10 @@ pub struct TrackEndHandler {
     pub ctx_data: Arc<RwLock<TypeMap>>,
 }
 
-pub struct TrackErrorHandler;
+pub struct TrackErrorHandler {
+    pub http: Arc<Http>,
+    pub channel_id: ChannelId,
+}
 
 pub struct ModifyQueueHandler {
     pub http: Arc<Http>,
@@ -105,6 +109,14 @@ impl EventHandler for TrackErrorHandler {
                         "[ERROR] playback failed for track {}: {err:?}",
                         handle.uuid()
                     );
+
+                    if let Ok(embed) = create_track_error_embed(handle, Some(err.to_string())) {
+                        let message = CreateMessage::new().add_embed(embed);
+
+                        if let Err(err) = self.channel_id.send_message(&self.http, message).await {
+                            println!("[ERROR] failed to send playback error message: {err:?}")
+                        }
+                    }
                 }
             }
         }
